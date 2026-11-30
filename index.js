@@ -15,13 +15,25 @@
 
 const MODULE = 'cacheOptimizer';
 const DEFAULTS = Object.freeze({
+    version: 2,
     enabled: true,
     routeWorldInfo: true,
     hoistStatic: true,
     learn: true,
+    finalPass: true,
     stickyLore: false,
     stickyTurns: 6,
-    volatileHeads: ['〔记忆系统私密简报'],
+    // 已知会变、又被注入成「聊天记录之前的 system 块」的内容开头。
+    // 〔记忆系统私密简报：柏宝书；
+    // <前情摘要>/<前情回顾>/<前情提要>：索绪尔的语境织机「编年体大总结」replace_floors 输出；
+    // 【主要角色状态】/【设定外配角】/【用户角色栏_*】/【女性生理_当前记录】：语境织机「角色状态 / 用户角色栏」的 after_char 注入
+    volatileHeads: [
+        '〔记忆系统私密简报',
+        '<前情摘要>', '<前情回顾>', '<前情提要>',
+        '【主要角色状态', '【设定外配角',
+        '<用户角色栏_当前状态>', '<用户角色栏_持有物品>',
+        '<女性生理_当前记录>',
+    ],
     learnedHeads: [],
     keepPatterns: 'output_format|Force_Structured|^<\\/?Format>|jailbreak|破限',
 });
@@ -59,8 +71,20 @@ function ctx() {
 function settings() {
     const all = ctx().extensionSettings;
     all[MODULE] ??= structuredClone(DEFAULTS);
+    // 先记下旧版本号：下面的 ??= 会把缺失的 version 补成新版本，补完就判断不出来了
+    const savedVersion = Number(all[MODULE].version) || 0;
     for (const [key, value] of Object.entries(DEFAULTS)) {
         all[MODULE][key] ??= structuredClone(value);
+    }
+    // 旧安装升级：把新版本内置的易变块并进已有名单，否则老设置里没有 <前情摘要> / 【主要角色状态】
+    if (savedVersion !== DEFAULTS.version) {
+        const heads = all[MODULE].volatileHeads;
+        if (Array.isArray(heads)) {
+            for (const head of DEFAULTS.volatileHeads) {
+                if (!heads.includes(head)) heads.push(head);
+            }
+        }
+        all[MODULE].version = DEFAULTS.version;
     }
     return all[MODULE];
 }
@@ -220,9 +244,26 @@ function isTopBlock(message) {
     return t.startsWith(STATIC_OPEN) || t.startsWith(STICKY_OPEN);
 }
 
+/** 用户/内置名单里明确知道的易变块（大小不限：挪走不增加字数，只换来前缀可缓存） */
+function isKnownVolatile(head) {
+    return (settings().volatileHeads ?? []).some(h => h && head.startsWith(h));
+}
+
+/**
+ * 同深度、同角色的多条注入会被酒馆拼成一条消息，块就不在开头了。
+ * 这些标记本身足够独特，出现在正文里也只可能来自记忆插件，所以整条一起挪。
+ */
+function isKnownVolatileBody(body) {
+    return (settings().volatileHeads ?? []).some(h => h && h.length >= 6 && body.includes(h));
+}
+
+/** 自动学习出来的易变块（有大小上限，避免把整本世界书搬来搬去） */
+function isLearnedVolatile(head) {
+    return (settings().learnedHeads ?? []).some(h => h && head.startsWith(h));
+}
+
 function isVolatileHead(head) {
-    const { volatileHeads, learnedHeads } = settings();
-    return [...volatileHeads, ...learnedHeads].some(h => h && head.startsWith(h));
+    return isKnownVolatile(head) || isLearnedVolatile(head);
 }
 
 function normalize(value) {
@@ -276,11 +317,16 @@ function reorder(chat) {
         // 插在聊天记录最顶端的固定设定块就是要留在前面的
         if (chat[i].role === 'system' && !isTopBlock(chat[i])) moved.unshift(...chat.splice(i, 1));
     }
-    // 聊天记录之前的易变块（柏宝书历史摘要、学到的易变块、现场调整出来的动态世界书块）
+    // 聊天记录之前的易变块（记忆摘要、脚本塞进来的状态面板、学到的易变块、现场调整出来的动态世界书块）
     for (let i = start - 1; i >= 0; i--) {
-        const t = text(chat[i]).trimStart();
-        if (chat[i].role === 'system' && !isTopBlock(chat[i])
-            && ((isVolatileHead(headOf(chat[i])) && t.length <= MAX_LEARN_CHARS) || t.startsWith(WRAP_OPEN))) moved.unshift(...chat.splice(i, 1));
+        const msg = chat[i];
+        if (msg.role !== 'system' || isTopBlock(msg)) continue;
+        const t = text(msg).trimStart();
+        const head = headOf(msg);
+        if (isKnownVolatile(head) || isKnownVolatileBody(t) || t.startsWith(WRAP_OPEN)
+            || (isLearnedVolatile(head) && t.length <= MAX_LEARN_CHARS)) {
+            moved.unshift(...chat.splice(i, 1));
+        }
     }
     if (!moved.length) return 0;
 
@@ -331,6 +377,22 @@ function onPromptReady(data) {
         + (learned.length ? `；新学到易变块 ${learned.length} 个（下一轮生效）` : '');
     $('#cacheopt_last').text(lastRun);
     renderLearned();
+}
+
+/**
+ * 最后一道重排：很多脚本（酒馆助手 / 语境织机等）也在 CHAT_COMPLETION_PROMPT_READY 上改写整份 chat，
+ * 而且注册得比扩展晚，会把上面挪好的块重新塞回聊天记录前面。CHAT_COMPLETION_SETTINGS_READY 在
+ * PROMPT_READY 之后、真正发请求之前触发，拿到的就是最终 messages，在这里再挪一次最稳。
+ */
+function onSettingsReady(data) {
+    const s = settings();
+    if (!s.enabled || !s.finalPass || !Array.isArray(data?.messages)) return;
+    const type = String(data.type ?? '').toLowerCase();
+    if (type === 'quiet' || type === 'quiet_prompt') return;
+    const n = reorder(data.messages);
+    if (!n) return;
+    lastRun = `${new Date().toLocaleTimeString()} 最终重排（脚本改写之后）：移动了 ${n} 个块`;
+    $('#cacheopt_last').text(lastRun);
 }
 
 // ───────────────────────── 4. 免费稳定性检查 ─────────────────────────
@@ -503,6 +565,10 @@ function renderSettings() {
           <label class="checkbox_label"><input id="cacheopt_sticky" type="checkbox"> 关键词设定放到聊天记录前并保持
             <input id="cacheopt_sticky_turns" class="text_pole cacheopt-num" type="number" min="1" max="50"> 条消息（场景稳定时更省，换场景那轮更贵；Gemini / Vertex 或开了提示词后处理时自动不生效）</label>
           <label class="checkbox_label"><input id="cacheopt_learn" type="checkbox"> 自动学习系统提示里的易变块</label>
+          <label class="checkbox_label"><input id="cacheopt_final" type="checkbox"> 最终重排：脚本改写提示词之后再挪一次（酒馆助手 / 语境织机等）</label>
+          <label class="cacheopt-label">易变块开头（每行一个，已知每轮会变、要从系统提示里挪走的块）
+            <textarea id="cacheopt_volatile" class="text_pole" rows="4"></textarea>
+          </label>
           <label class="cacheopt-label">保持原位的条目（正则，匹配条目名或内容开头）
             <input id="cacheopt_keep" class="text_pole" type="text">
           </label>
@@ -523,6 +589,11 @@ function renderSettings() {
     bindCheckbox('#cacheopt_route', 'routeWorldInfo');
     bindCheckbox('#cacheopt_hoist', 'hoistStatic');
     bindCheckbox('#cacheopt_learn', 'learn');
+    bindCheckbox('#cacheopt_final', 'finalPass');
+    $('#cacheopt_volatile').val((settings().volatileHeads ?? []).join('\n')).on('change', function () {
+        settings().volatileHeads = String($(this).val() ?? '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+        save();
+    });
     bindCheckbox('#cacheopt_sticky', 'stickyLore');
     $('#cacheopt_sticky_turns').val(settings().stickyTurns).on('change', function () {
         settings().stickyTurns = Math.min(50, Math.max(1, Math.floor(Number($(this).val())) || DEFAULTS.stickyTurns));
@@ -564,4 +635,5 @@ jQuery(() => {
         routeEntries([data?.globalLore, data?.characterLore, data?.chatLore, data?.personaLore]);
     });
     c.eventSource.on(c.eventTypes.CHAT_COMPLETION_PROMPT_READY, onPromptReady);
+    c.eventSource.on(c.eventTypes.CHAT_COMPLETION_SETTINGS_READY, onSettingsReady);
 });
